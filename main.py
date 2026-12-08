@@ -48,7 +48,6 @@ def dp_value_plain(items, W, sv):
 def dp_weight(items, W, sv):
     """max value, dp[w] = best value with weight at most w. SWAR-packed."""
     B = 32 if sv < 2147483648 else 64
-    SH = (1, 2, 4, 8, 16) if B == 32 else (1, 2, 4, 8, 16, 32)
     M = ((1 << (B * (W + 1))) - 1) // ((1 << B) - 1)
     HI = M << (B - 1)
     FULL = (1 << (B * (W + 1))) - 1
@@ -62,8 +61,10 @@ def dp_weight(items, W, sv):
         cand = (D << (B * wt)) + val * mw
         diff = D - cand
         S = diff & HI
-        for s in SH:
-            S |= S >> s
+        # K1 sign-spread: S holds only each limb's top bit; S >> (B-1)
+        # moves it to bit 0, and the subtract fills bits 0..B-2 with no
+        # cross-limb borrow (minuend limb is 2^(B-1) iff subtrahend is 1).
+        S |= S - (S >> (B - 1))
         D = ((D & ~S) | (cand & S)) & FULL
     return (D >> (B * W)) & ((1 << B) - 1)
 
@@ -72,7 +73,6 @@ def dp_value(items, W, sv):
     """min weight, dp[v] = least weight for value exactly v. SWAR-packed."""
     B = 64
     INF = 1 << 62
-    SH = (1, 2, 4, 8, 16, 32)
     M = ((1 << (64 * (sv + 1))) - 1) // ((1 << 64) - 1)
     HI = M << 63
     FULL = (1 << (64 * (sv + 1))) - 1
@@ -91,8 +91,9 @@ def dp_value(items, W, sv):
         cand |= inflow[val]
         diff = D - cand
         S = diff & HI
-        for s in SH:
-            S |= S >> s
+        # K1 sign-spread (see dp_weight): 3 big-int ops replace the
+        # 6-step OR-propagation; no cross-limb borrow by construction.
+        S |= S - (S >> 63)
         D = ((D & S) | (cand & ~S)) & FULL
     # highest v with dp[v] <= W: sign bits of D - W*M, top set bit
     E = D - W * M
