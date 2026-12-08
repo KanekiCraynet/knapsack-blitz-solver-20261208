@@ -103,27 +103,39 @@ def dp_value(items, W, sv):
     return (S2.bit_length() - 1 - 63) // 64
 
 
+def _pareto(pairs):
+    """Keep only non-dominated (w, v) pairs, sorted by w with strictly
+    increasing v. Exact: a dominated partial pair can never lead to a
+    better completion (any completion feasible from it is feasible from
+    its dominator with value >=). For equal w only the max v survives
+    (sort puts it first, the rest fail the strictly-increasing test)."""
+    pairs.sort(key=lambda p: (p[0], -p[1]))
+    out = []
+    best = -1
+    for w, v in pairs:
+        if v > best:
+            best = v
+            out.append((w, v))
+    return out
+
+
 def mitm(items, W):
-    """meet in the middle, n <= 30."""
+    """meet in the middle, n <= 30. K3: prune each half to its Pareto
+    frontier DURING generation (was: full 2^(n/2) lists, only the second
+    half filtered after a full sort; the first half was never filtered).
+    Measured frontier on f06-like: 33-80 pairs vs 8k-33k raw."""
     n = len(items)
     n1 = n // 2
     A = items[:n1]
     B = items[n1:]
     sa = [(0, 0)]
     for wt, val in A:
-        sa += [(w + wt, v + val) for (w, v) in sa if w + wt <= W]
+        sa = _pareto(sa + [(w + wt, v + val) for (w, v) in sa if w + wt <= W])
     sb = [(0, 0)]
     for wt, val in B:
-        sb += [(w + wt, v + val) for (w, v) in sb if w + wt <= W]
-    sb.sort()
-    bw = []
-    bv = []
-    best = -1
-    for w, v in sb:
-        if v > best:
-            best = v
-            bw.append(w)
-            bv.append(v)
+        sb = _pareto(sb + [(w + wt, v + val) for (w, v) in sb if w + wt <= W])
+    bw = [w for w, _ in sb]
+    bv = [v for _, v in sb]
     ans = 0
     for w, v in sa:
         i = bisect_right(bw, W - w) - 1
