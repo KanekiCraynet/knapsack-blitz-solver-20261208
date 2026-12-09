@@ -10,6 +10,10 @@ cell); one big-int op processes all cells at once (C speed). The
 per-limb max/min uses the borrow-sign trick: in D-cand the top bit of
 a limb is set iff that limb of D is smaller (a borrow out of an equal
 limb is harmless — the limbs are equal there, so either side wins).
+
+K7: Lagrangian core reduction — the greedy/Dantzig bound fixes items
+far from the break ratio (exact integer arithmetic), and only the
+small core near the break item is solved exactly (MITM/DP dispatch).
 """
 import heapq
 import os
@@ -18,6 +22,8 @@ from bisect import bisect_right
 
 LIM = 2000000
 PLAIN_CELLS = 5000  # below this, textbook loops beat SWAR setup cost
+CORE_MIN_N = 30  # K7: below this the sort + bound passes cost more than the DP they save
+BNB_NODE_CAP = 10000  # K7 B&B: abort to MITM past this many nodes (bounds worst-case time)
 
 
 def dp_weight_plain(items, W):
@@ -169,6 +175,163 @@ def reduce_multiplicity(items, W):
     return out
 
 
+def _core_reduce(items, W):
+    """K7: Lagrangian core reduction (exact).
+
+    Sort by efficiency; greedy feasible LB (take in order if it fits,
+    plus the best single item); the break item b (first that does not
+    fit) gives the Lagrangian multiplier lambda = v_b / w_b. Exact
+    integer reduced costs U_i = v_i*w_b - v_b*w_i (sign = sign of
+    v_i - lambda*w_i). With S = sum of positive U_i, the scaled
+    Lagrangian bound is vb*W + S (= wb * L(lambda)) and the scaled
+    incumbent is lb*wb. An item with U_i > 0 is fixed IN when the best
+    solution without it (bound scaled_L - U_i) cannot beat the
+    incumbent; an item with U_i < 0 is fixed OUT when the best solution
+    with it (bound scaled_L + U_i) cannot beat the incumbent. Both
+    bounds are valid upper bounds for every lambda >= 0, so the fixing
+    is exact: the optimum is max(fixed value + core optimum, LB).
+    Items near the break ratio (U_i ~ 0) stay in the core. Measured
+    cores: p1 ~24/101, f04 41/246, f08 1/261, f07 49/150,
+    f10 ~260/500, f06 ~24/30. Returns (core, fixed_value,
+    remaining_W, lb). If every item fits, core is [] and fixed_value
+    is the total value."""
+    s = sorted(items, key=lambda p: p[1] / p[0], reverse=True)
+    cap = W
+    lb = 0
+    best_single = 0
+    b = -1
+    for i, (w, v) in enumerate(s):
+        # best single item: only items that fit the full capacity are
+        # feasible on their own (an item heavier than W2 but lighter
+        # than W must NOT count — it cannot be taken at all here)
+        if w <= W and v > best_single:
+            best_single = v
+        if w <= cap:
+            cap -= w
+            lb += v
+        elif b < 0:
+            b = i
+    if lb < best_single:
+        lb = best_single
+    if b < 0:
+        return [], lb, W, lb
+    wb, vb = s[b]
+    Us = []
+    S = 0
+    for w, v in s:
+        u = v * wb - vb * w
+        Us.append(u)
+        if u > 0:
+            S += u
+    scaled_L = vb * W + S
+    scaled_LB = lb * wb
+    core = []
+    fw = 0
+    fv = 0
+    for (w, v), u in zip(s, Us):
+        if u > 0 and scaled_L - u <= scaled_LB:
+            fw += w
+            fv += v
+        elif u < 0 and scaled_L + u <= scaled_LB:
+            pass  # fixed OUT
+        else:
+            core.append((w, v))
+    return core, fv, W - fw, lb
+
+
+def _greedy_lb(items, W):
+    """Feasible lower bound for B&B: greedy by efficiency + best single
+    item that fits (the best-single must fit W, else it is not a
+    feasible incumbent and B&B would return an inflated value)."""
+    s = sorted(items, key=lambda p: p[1] / p[0], reverse=True)
+    cap = W
+    lb = 0
+    best_single = 0
+    for w, v in s:
+        if w <= W and v > best_single:
+            best_single = v
+        if w <= cap:
+            cap -= w
+            lb += v
+    return lb if lb >= best_single else best_single
+
+
+def _bnb(items, W, incumbent, node_cap=BNB_NODE_CAP):
+    """K7 branch-and-bound, exact integer Dantzig bound, items taken in
+    efficiency order (take branch first). Returns the optimum, or None
+    when node_cap is hit (caller falls back to MITM). Items are sorted
+    here, so callers may pass any order. Validated: matches MITM /
+    brute force on f06-like and p1-core cases (see knapsack-k7 report).
+    """
+    s = sorted(items, key=lambda p: p[1] / p[0], reverse=True)
+    n = len(s)
+    pw = [0] * (n + 1)
+    pv = [0] * (n + 1)
+    for i, (w, v) in enumerate(s):
+        pw[i + 1] = pw[i] + w
+        pv[i + 1] = pv[i] + v
+    best = incumbent
+    nodes = 0
+    stack = [(0, W, 0)]
+    while stack:
+        i, cap, cur = stack.pop()
+        nodes += 1
+        if nodes > node_cap:
+            return None
+        if i == n:
+            if cur > best:
+                best = cur
+            continue
+        # last whole item j: items[i..j] fit in cap, item j+1 is fractional
+        lo = bisect_right(pw, pw[i] + cap, i + 1, n + 1) - 1
+        j = lo - 1
+        if j >= n - 1:
+            # everything left fits: exact optimum from this node
+            bound_num = cur + (pv[n] - pv[i])
+            if bound_num > best:
+                best = bound_num
+            continue
+        whole_v = pv[j + 1] - pv[i]
+        whole_w = pw[j + 1] - pw[i]
+        wj, vj = s[j + 1]
+        # Dantzig bound, exact integer compare (no floats):
+        # prune when cur + whole_v + (cap - whole_w)*vj/wj <= best
+        if (cur + whole_v) * wj + (cap - whole_w) * vj <= best * wj:
+            continue
+        w0, v0 = s[i]
+        stack.append((i + 1, cap, cur))
+        if w0 <= cap:
+            stack.append((i + 1, cap - w0, cur + v0))
+    return best
+
+
+def _dispatch(items, W):
+    """Pick the exact method by the case's bounds (was inline in
+    solve_case). Recomputes n/sv on the given (possibly reduced) set."""
+    n = len(items)
+    if n == 0:
+        return 0
+    sv = 0
+    for _, v in items:
+        sv += v
+    nw = n * W
+    nv = n * sv
+    if nw <= LIM and (nv > LIM or W <= sv):
+        return dp_weight_plain(items, W) if nw <= PLAIN_CELLS else dp_weight(items, W, sv)
+    if nv <= LIM:
+        return dp_value_plain(items, W, sv) if nv <= PLAIN_CELLS else dp_value(items, W, sv)
+    if nw <= LIM:
+        return dp_weight_plain(items, W) if nw <= PLAIN_CELLS else dp_weight(items, W, sv)
+    if n <= 30:
+        # K7: B&B with Dantzig bound beats MITM 3.8-8.8x on f06-like
+        # cases; node cap falls back to MITM on pathological inputs.
+        r = _bnb(items, W, _greedy_lb(items, W))
+        if r is not None:
+            return r
+        return mitm(items, W)
+    return dp_weight(items, W, sv) if W <= sv else dp_value(items, W, sv)
+
+
 def solve_case(items, W):
     n = len(items)
     if n == 0:
@@ -192,17 +355,14 @@ def solve_case(items, W):
         sv = 0
         for _, v in items:
             sv += v
-    nw = n * W
-    nv = n * sv
-    if nw <= LIM and (nv > LIM or W <= sv):
-        return dp_weight_plain(items, W) if nw <= PLAIN_CELLS else dp_weight(items, W, sv)
-    if nv <= LIM:
-        return dp_value_plain(items, W, sv) if nv <= PLAIN_CELLS else dp_value(items, W, sv)
-    if nw <= LIM:
-        return dp_weight_plain(items, W) if nw <= PLAIN_CELLS else dp_weight(items, W, sv)
-    if n <= 30:
-        return mitm(items, W)
-    return dp_weight(items, W, sv) if W <= sv else dp_value(items, W, sv)
+    # K7 Lagrangian core reduction (exact); gated to n >= 30 so the
+    # sort + bound passes never cost more than the DP they save
+    # (f02-like n<=12 plain loops are ~12 us/case).
+    if n >= CORE_MIN_N:
+        core, fv, W2, lb = _core_reduce(items, W)
+        if len(core) < n:
+            return max(fv + _dispatch(core, W2), lb)
+    return _dispatch(items, W)
 
 
 def main():
