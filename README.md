@@ -9,15 +9,6 @@ Exact 0/1 knapsack solver in Python 3.13 (standard library only), built for the
 
 ## How it works
 
-`main.py` is a thin stub that imports `solver` (it adds its own directory to
-`sys.path` first, because the grader runs Python with `-P`). The solver lives
-in `solver.py`; a hash-based bytecode cache
-`__pycache__/solver.cpython-313.pyc` (PEP 552, built from `solver.py` with
-Python 3.13) ships in the repo so the grader loads bytecode instead of
-compiling `solver.py` on every run. The `.pyc` is deterministic from the
-shipped source — if it ever fails validation, CPython falls back to compiling
-the source.
-
 `main.py` reads a batch of cases from `/input/<id>.in` and writes one answer
 per case to `/output/<id>.out`. Input format: first line `T`, then per case a
 line `N W` followed by `N` lines of `weight value`. Every answer is the exact
