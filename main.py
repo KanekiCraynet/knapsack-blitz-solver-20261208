@@ -53,8 +53,11 @@ def dp_value_plain(items, W, sv):
 
 
 def dp_weight(items, W, sv):
-    """max value, dp[w] = best value with weight at most w. SWAR-packed."""
-    B = 32 if sv < 2147483648 else 64
+    """max value, dp[w] = best value with weight at most w. SWAR-packed.
+    Adaptive limb width: B = bit_length(sv)+1 (min 2) — values never
+    exceed sv, so the guard bit stays empty and no inter-limb carry
+    corrupts a limb (D[l-wt] + val <= 2*sv < 2**B)."""
+    B = max(sv.bit_length() + 1, 2)
     M = ((1 << (B * (W + 1))) - 1) // ((1 << B) - 1)
     HI = M << (B - 1)
     FULL = (1 << (B * (W + 1))) - 1
@@ -72,42 +75,48 @@ def dp_weight(items, W, sv):
         # moves it to bit 0, and the subtract fills bits 0..B-2 with no
         # cross-limb borrow (minuend limb is 2^(B-1) iff subtrahend is 1).
         S |= S - (S >> (B - 1))
-        D = ((D & ~S) | (cand & S)) & FULL
+        # Branchless select via XOR (3 big-int ops vs 4): S=1 -> cand.
+        D = (D ^ ((D ^ cand) & S)) & FULL
     return (D >> (B * W)) & ((1 << B) - 1)
 
 
 def dp_value(items, W, sv):
-    """min weight, dp[v] = least weight for value exactly v. SWAR-packed."""
-    B = 64
-    INF = 1 << 62
-    M = ((1 << (64 * (sv + 1))) - 1) // ((1 << 64) - 1)
-    HI = M << 63
-    FULL = (1 << (64 * (sv + 1))) - 1
+    """min weight, dp[v] = least weight for value exactly v. SWAR-packed.
+    Adaptive limb width: B = bit_length(2*W)+2 (min 2), INF = 1<<(B-2).
+    Weights never exceed W and INF + wt < 2**(B-1), so the guard bit
+    stays empty and no inter-limb carry corrupts a limb."""
+    B = max((2 * W).bit_length() + 2, 2)
+    INF = 1 << (B - 2)
+    M = ((1 << (B * (sv + 1))) - 1) // ((1 << B) - 1)
+    HI = M << (B - 1)
+    FULL = (1 << (B * (sv + 1))) - 1
     D = INF * M - INF  # limb 0 = 0, rest INF
     cache = {}
     inflow = {}
     for wt, val in items:
         mv = cache.get(val)
         if mv is None:
-            mv = M & ~((1 << (64 * val)) - 1)
+            mv = M & ~((1 << (B * val)) - 1)
             cache[val] = mv
             # INF in the low val limbs: candidate is "no candidate" there,
             # and a 0 would wrongly win the min
-            inflow[val] = INF * (M & ((1 << (64 * val)) - 1))
-        cand = (D << (64 * val)) + wt * mv
+            inflow[val] = INF * (M & ((1 << (B * val)) - 1))
+        cand = (D << (B * val)) + wt * mv
         cand |= inflow[val]
         diff = D - cand
         S = diff & HI
         # K1 sign-spread (see dp_weight): 3 big-int ops replace the
         # 6-step OR-propagation; no cross-limb borrow by construction.
-        S |= S - (S >> 63)
-        D = ((D & S) | (cand & ~S)) & FULL
+        S |= S - (S >> (B - 1))
+        # Branchless select via XOR (reversed polarity, S=1 -> D):
+        # cand ^ ((D ^ cand) & S).
+        D = (cand ^ ((D ^ cand) & S)) & FULL
     # highest v with dp[v] <= W: sign bits of D - W*M, top set bit
     E = D - W * M
     S2 = E & HI
     if not S2:
         return 0
-    return (S2.bit_length() - 1 - 63) // 64
+    return (S2.bit_length() - 1 - (B - 1)) // B
 
 
 def _pareto(pairs):
